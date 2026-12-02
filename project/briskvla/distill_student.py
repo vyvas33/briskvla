@@ -274,7 +274,12 @@ def compute_losses(
         with record_hidden(student, use_hidden) as student_hidden:
             v_student = student_velocity(x_t, t)
         if weights["velocity"] > 0:
-            losses["velocity"] = action_mse(v_student, v_teacher, n_dims)
+            vel_real = action_mse(v_student, v_teacher, n_dims)
+            if v_student.shape[-1] > n_dims:
+                vel_pad = F.mse_loss(v_student[..., n_dims:].float(), v_teacher[..., n_dims:].float())
+                losses["velocity"] = vel_real + vel_pad
+            else:
+                losses["velocity"] = vel_real
         if use_hidden:
             losses["hidden"] = hidden_mse(student_hidden, teacher_hidden, pairs)
         if weights["gt"] > 0:
@@ -299,7 +304,16 @@ def compute_losses(
 
 
 @torch.no_grad()
-def validate(teacher, student, val_loader, preprocessor, pairs, max_batches: int, seed: int) -> dict:
+def validate(
+    teacher,
+    student,
+    val_loader,
+    preprocessor,
+    pairs,
+    max_batches: int,
+    seed: int,
+    student_num_steps: int | None = None,
+) -> dict:
     """Held-out metrics with fixed noise, so numbers are comparable across steps and layouts.
 
     chunk_mse_teacher  student vs teacher action chunks, both sampled with num_steps from the same noise
@@ -327,7 +341,13 @@ def validate(teacher, student, val_loader, preprocessor, pairs, max_batches: int
             lang = (batch[OBS_LANGUAGE_TOKENS], batch[OBS_LANGUAGE_ATTENTION_MASK])
             noise = t_model.sample_noise(actions.shape, actions.device)
             chunk_teacher = t_model.sample_actions(images, img_masks, *lang, state, noise=noise)
-            chunk_student = s_model.sample_actions(images, img_masks, *lang, state, noise=noise)
+            orig_num_steps = s_model.config.num_steps
+            if student_num_steps is not None:
+                s_model.config.num_steps = student_num_steps
+            try:
+                chunk_student = s_model.sample_actions(images, img_masks, *lang, state, noise=noise)
+            finally:
+                s_model.config.num_steps = orig_num_steps
             is_pad = batch.get("action_is_pad")
             metrics = {
                 "velocity": losses["velocity"].item(),
@@ -374,7 +394,7 @@ TRAINING_STATE = "training_state.pt"
 RESUME_KEYS = (
     "steps", "batch_size", "grad_accum", "lr", "decay_lr", "warmup_steps", "weight_decay", "seed",
     "w_velocity", "w_hidden", "w_output", "w_gt", "hidden_map", "output_every", "student_num_steps",
-    "val_fraction", "max_episodes", "amp", "empty_cameras",
+    "student_num_steps_choices", "val_fraction", "max_episodes", "amp", "empty_cameras",
 )  # fmt: skip
 
 
@@ -537,6 +557,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Student denoising steps in the output loss (default: the teacher's num_steps)",
     )
+    p.add_argument(
+        "--student_num_steps_choices",
+        type=str,
+        default=None,
+        help="Optional comma-separated student denoising steps sampled per batch in the output loss (e.g. '1,3,10')",
+    )
     # Optimization (defaults follow the teacher's train_config.json)
     p.add_argument("--steps", type=int, default=5000)
     p.add_argument("--batch_size", type=int, default=8)
@@ -593,6 +619,13 @@ def main() -> None:
     pairs = hidden_pairs(layers, args.hidden_map, teacher.config.num_vlm_layers)
     weights = {"velocity": args.w_velocity, "hidden": args.w_hidden, "output": args.w_output, "gt": args.w_gt}
     student_num_steps = args.student_num_steps or teacher.config.num_steps
+    step_choices = (
+        [int(x) for x in args.student_num_steps_choices.split(",") if x.strip()]
+        if args.student_num_steps_choices
+        else None
+    )
+    if step_choices is not None and (not step_choices or any(k <= 0 for k in step_choices)):
+        raise ValueError(f"--student_num_steps_choices must contain positive ints, got {step_choices}")
     role = infer_model_role(args.w_velocity, args.w_hidden, args.w_output, args.steps)
 
     preprocessor, _ = make_pre_post_processors(
@@ -657,6 +690,7 @@ def main() -> None:
         "expert_intermediate_sizes": student.config.expert_intermediate_sizes,
         "num_expert_layers": len(layers),
         "student_num_steps": student_num_steps,
+        "student_num_steps_choices": step_choices,
         "teacher_dir": str(teacher_dir),
         "train_episodes": len(train_eps),
         "val_episodes": val_eps,
@@ -694,7 +728,16 @@ def main() -> None:
         print(" ".join(f"{k}={v:.5g}" if isinstance(v, float) else f"{k}={v}" for k, v in record.items()))
 
     def run_validation(step: int) -> dict:
-        metrics = validate(teacher, student, val_loader, preprocessor, pairs, args.val_batches, args.seed)
+        metrics = validate(
+            teacher,
+            student,
+            val_loader,
+            preprocessor,
+            pairs,
+            args.val_batches,
+            args.seed,
+            student_num_steps=student_num_steps,
+        )
         log({"split": "val", "step": step, **metrics})
         return metrics
 
@@ -736,9 +779,10 @@ def main() -> None:
         with_output = step % args.output_every == 0
         for _ in range(args.grad_accum):
             batch = preprocess(next(train_iter), preprocessor)
+            step_k = random.choice(step_choices) if step_choices else student_num_steps
             with autocast:
                 losses = compute_losses(
-                    teacher, student, batch, weights, pairs, student_num_steps, with_output
+                    teacher, student, batch, weights, pairs, step_k, with_output
                 )
             (losses["total"] / args.grad_accum).backward()
             for k, v in losses.items():

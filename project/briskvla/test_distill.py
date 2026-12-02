@@ -185,3 +185,22 @@ def test_resume_restores_student_optimizer_and_schedule(teacher, tmp_path):
         load_training_state(
             tmp_path, load_student(teacher, layers, None), *make_optimizer(fresh), other, layers
         )
+
+
+def test_velocity_loss_supervises_padded_dims(teacher):
+    """Velocity loss must supervise padded action dims (>= n_dims) so they cannot drift into a scratchpad."""
+    layers = LAYOUTS["early"]
+    student = load_student(teacher, layers, None).train()
+    student.zero_grad(set_to_none=True)
+
+    torch.manual_seed(0)
+    vel_only = {"velocity": 1.0, "hidden": 0.0, "output": 0.0, "gt": 0.0}
+    losses = compute_losses(
+        teacher, student, random_batch(teacher), vel_only, hidden_pairs(layers, "same_depth"), 3
+    )
+    losses["total"].backward()
+
+    n_dims = teacher.config.action_feature.shape[0]
+    grad = student.model.action_out_proj.weight.grad
+    assert grad is not None
+    assert grad[n_dims:].abs().sum().item() > 0
