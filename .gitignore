@@ -169,6 +169,7 @@ outputs/
 # BriskVLA generated report figures. Scripts are tracked; rendered images stay local.
 project/briskvla/figures/*
 !project/briskvla/figures/*.py
+!project/briskvla/figures/*.md
 
 # Translations
 *.mo
