@@ -166,8 +166,9 @@ sbatch*.sh
 data/
 outputs/
 
-# BriskVLA generated report figures
-project/briskvla/figures/
+# BriskVLA generated report figures. Scripts are tracked; rendered images stay local.
+project/briskvla/figures/*
+!project/briskvla/figures/*.py
 
 # Translations
 *.mo
